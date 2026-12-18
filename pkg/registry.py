@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import http.client
 import json
 import os
 import shutil
 import tarfile
 import tempfile
+import threading
+import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable, Iterator, Sequence
 
 from .core import (
     MANIFEST_NAME,
@@ -26,12 +32,92 @@ from .semver import Version
 
 
 REGISTRY_ENV = "YUBAPKG_REGISTRY_URL"
+MIRRORS_ENV = "YUBAPKG_REGISTRY_MIRRORS"
+SHARED_CACHE_ENV = "YUBAPKG_CACHE_DIR"
+TIMEOUT_ENV = "YUBAPKG_HTTP_TIMEOUT"
+RETRIES_ENV = "YUBAPKG_HTTP_RETRIES"
+BACKOFF_ENV = "YUBAPKG_HTTP_BACKOFF"
+CONCURRENCY_ENV = "YUBAPKG_CONCURRENCY"
+LOCK_TIMEOUT_ENV = "YUBAPKG_LOCK_TIMEOUT"
 MAX_METADATA_BYTES = 4 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 MAX_EXPANDED_BYTES = 256 * 1024 * 1024
 MAX_ARCHIVE_FILES = 20_000
 HTTP_TIMEOUT = 15
+DEFAULT_RETRIES = 3
+DEFAULT_BACKOFF = 0.25
+DEFAULT_CONCURRENCY = 4
+MAX_CONCURRENCY = 16
+DEFAULT_LOCK_TIMEOUT = 60
+RETRYABLE_HTTP_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
 SUPPORTED_YUBALANG = frozenset({"1.2", "1.3"})
+_CONFIG_KEYS = frozenset({"registry_url", "mirrors"})
+_cache_state_guard = threading.Lock()
+_cache_rlocks: dict[str, threading.RLock] = {}
+_cache_depths: dict[tuple[str, int], int] = {}
+
+
+def _env_number(
+    name: str,
+    default: float,
+    *,
+    minimum: float,
+    maximum: float,
+    integer: bool = False,
+) -> float | int:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return int(default) if integer else default
+    try:
+        value = int(raw) if integer else float(raw)
+    except ValueError as error:
+        raise PackageError(f"{name} must be a number.") from error
+    if value != value or value < minimum or value > maximum:
+        raise PackageError(f"{name} must be between {minimum} and {maximum}.")
+    return value
+
+
+def http_timeout() -> float:
+    return float(_env_number(TIMEOUT_ENV, HTTP_TIMEOUT, minimum=0.01, maximum=300))
+
+
+def http_retries() -> int:
+    return int(_env_number(RETRIES_ENV, DEFAULT_RETRIES, minimum=0, maximum=10, integer=True))
+
+
+def http_backoff() -> float:
+    return float(_env_number(BACKOFF_ENV, DEFAULT_BACKOFF, minimum=0.0, maximum=30))
+
+
+def concurrency_limit() -> int:
+    return int(
+        _env_number(
+            CONCURRENCY_ENV,
+            DEFAULT_CONCURRENCY,
+            minimum=1,
+            maximum=MAX_CONCURRENCY,
+            integer=True,
+        )
+    )
+
+
+def _lock_timeout() -> float:
+    return float(
+        _env_number(LOCK_TIMEOUT_ENV, DEFAULT_LOCK_TIMEOUT, minimum=0.1, maximum=600)
+    )
+
+
+def _shared_cache_dir() -> Path | None:
+    raw = os.environ.get(SHARED_CACHE_ENV)
+    if raw is not None:
+        if not raw.strip():
+            return None
+        return Path(raw).expanduser()
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        return base / "YubaPKG" / "cache"
+    base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return base / "yubapkg"
 
 
 def _global_config_path() -> Path:
@@ -47,27 +133,41 @@ def _global_config_path() -> Path:
     return base / "yubapkg" / "config.json"
 
 
-def _configured_registry(root: Path | None, global_config: bool) -> str | None:
-    if global_config:
-        path = _global_config_path()
-    else:
-        if root is None:
-            return None
-        path = root / "yubapkg.config.json"
+def _load_config(path: Path) -> dict[str, Any] | None:
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise PackageError(f"Cannot read registry configuration '{path}': {error}") from error
-    if (
-        not isinstance(config, dict)
-        or set(config) - {"registry_url"}
-        or not isinstance(config.get("registry_url"), str)
-        or not config["registry_url"]
-    ):
+    if not isinstance(config, dict) or set(config) - _CONFIG_KEYS:
         raise PackageError(f"Registry configuration '{path}' is malformed.")
-    return config["registry_url"]
+    normalized: dict[str, Any] = {}
+    if "registry_url" in config:
+        value = config["registry_url"]
+        if not isinstance(value, str) or not value:
+            raise PackageError(f"Registry configuration '{path}' is malformed.")
+        normalized["registry_url"] = registry_url(value)
+    if "mirrors" in config:
+        mirrors = config["mirrors"]
+        if not isinstance(mirrors, list) or any(
+            not isinstance(item, str) or not item for item in mirrors
+        ):
+            raise PackageError(f"Registry configuration '{path}' is malformed.")
+        normalized["mirrors"] = [registry_url(item) for item in mirrors]
+    if not normalized:
+        raise PackageError(f"Registry configuration '{path}' is malformed.")
+    return normalized
+
+
+def _config_layer(root: Path | None, global_config: bool) -> dict[str, Any] | None:
+    if global_config:
+        path = _global_config_path()
+    else:
+        if root is None:
+            return None
+        path = root / "yubapkg.config.json"
+    return _load_config(path)
 
 
 def registry_url(value: str | None = None, root: Path | None = None) -> str:
@@ -77,9 +177,11 @@ def registry_url(value: str | None = None, root: Path | None = None) -> str:
     if endpoint is None:
         endpoint = os.environ.get(REGISTRY_ENV)
     if endpoint is None:
-        endpoint = _configured_registry(root, global_config=False)
+        project = _config_layer(root, global_config=False)
+        endpoint = project.get("registry_url") if project else None
     if endpoint is None:
-        endpoint = _configured_registry(None, global_config=True)
+        user = _config_layer(None, global_config=True)
+        endpoint = user.get("registry_url") if user else None
     if not isinstance(endpoint, str) or not endpoint:
         raise PackageError(
             f"Registry dependencies require {REGISTRY_ENV} to name the trusted "
@@ -115,13 +217,69 @@ def registry_url(value: str | None = None, root: Path | None = None) -> str:
     return endpoint.rstrip("/")
 
 
+def _validated_mirrors(values: Sequence[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        normalized = registry_url(value.strip())
+        key = normalized.casefold()
+        if key not in seen:
+            seen.add(key)
+            result.append(normalized)
+    return result
+
+
+def registry_mirrors(root: Path | None = None) -> list[str]:
+    if MIRRORS_ENV in os.environ:
+        raw = os.environ[MIRRORS_ENV]
+        if not raw.strip():
+            return []
+        return _validated_mirrors([item for item in raw.split(",") if item.strip()])
+    project = _config_layer(root, global_config=False)
+    if project is not None and "mirrors" in project:
+        return list(project["mirrors"])
+    user = _config_layer(None, global_config=True)
+    if user is not None and "mirrors" in user:
+        return list(user["mirrors"])
+    return []
+
+
+def configured_registry_mirrors(
+    root: Path | None = None, global_config: bool = False
+) -> list[str] | None:
+    config = _config_layer(root, global_config)
+    if config is None or "mirrors" not in config:
+        return None
+    return list(config["mirrors"])
+
+
 def configured_registry_url(
     root: Path | None = None, global_config: bool = False
 ) -> str | None:
-    value = _configured_registry(root, global_config)
-    if value is not None:
-        return registry_url(value)
-    return None
+    config = _config_layer(root, global_config)
+    if config is None:
+        return None
+    value = config.get("registry_url")
+    if value is None:
+        return None
+    return registry_url(value)
+
+
+def _write_config(
+    path: Path,
+    config: dict[str, Any],
+) -> Path:
+    try:
+        if not config:
+            path.unlink(missing_ok=True)
+        else:
+            _atomic_write(
+                path,
+                (json.dumps(config, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            )
+    except OSError as error:
+        raise PackageError(f"Cannot update registry configuration '{path}': {error}") from error
+    return path
 
 
 def set_registry_url(
@@ -133,32 +291,155 @@ def set_registry_url(
         raise PackageError("Project registry configuration requires a project manifest.")
     if value is not None:
         value = registry_url(value)
-    if global_config:
-        path = _global_config_path()
+    path = _global_config_path() if global_config else root / "yubapkg.config.json"
+    existing = _load_config(path) or {}
+    if value is None:
+        existing.pop("registry_url", None)
     else:
-        path = root / "yubapkg.config.json"
-    try:
-        if value is None:
-            path.unlink(missing_ok=True)
-        else:
-            _atomic_write(
-                path,
-                (json.dumps({"registry_url": value}, indent=2, sort_keys=True) + "\n").encode(
-                    "utf-8"
-                ),
-            )
-    except OSError as error:
-        raise PackageError(f"Cannot update registry configuration '{path}': {error}") from error
-    return path
+        existing["registry_url"] = value
+    return _write_config(path, existing)
 
 
-def search_registry(endpoint: str, query: str = "") -> list[dict[str, str]]:
-    url = f"{endpoint}/v1/search.json"
-    data, _ = _read_response(url, {"Accept": "application/json"}, MAX_METADATA_BYTES)
+def set_registry_mirrors(
+    values: list[str] | None,
+    root: Path | None = None,
+    global_config: bool = False,
+) -> Path:
+    if not global_config and root is None:
+        raise PackageError("Project registry configuration requires a project manifest.")
+    path = _global_config_path() if global_config else root / "yubapkg.config.json"
+    existing = _load_config(path) or {}
+    if values is None:
+        existing.pop("mirrors", None)
+    else:
+        existing["mirrors"] = _validated_mirrors(values)
+        if not existing["mirrors"]:
+            existing.pop("mirrors", None)
+    return _write_config(path, existing)
+
+
+class _FileLock:
+    def __init__(self, timeout: float) -> None:
+        self.timeout = timeout
+
+    def acquire(self, handle: Any, path: Path) -> None:
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError as error:
+                if time.monotonic() >= deadline:
+                    raise PackageError(
+                        f"Timed out after {self.timeout:g}s waiting for cache lock '{path}'."
+                    ) from error
+                time.sleep(0.05)
+
+    def release(self, handle: Any) -> None:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+
+@contextlib.contextmanager
+def cache_lock(root: Path) -> Iterator[None]:
+    """Serialize cache and installation mutations for one project safely."""
+    canonical = str(root.resolve())
+    with _cache_state_guard:
+        rlock = _cache_rlocks.setdefault(canonical, threading.RLock())
+    rlock.acquire()
+    key = (canonical, threading.get_ident())
+    handle: Any = None
     try:
-        index = json.loads(data.decode("utf-8"))
-    except (UnicodeError, json.JSONDecodeError) as error:
-        raise PackageError(f"Registry search index is invalid: {error}") from error
+        with _cache_state_guard:
+            depth = _cache_depths.get(key, 0)
+        if depth == 0:
+            lock_path = root.resolve() / ".yuba" / ".cache.lock"
+            try:
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                handle = lock_path.open("a+b")
+                if os.name == "nt":
+                    handle.seek(0, os.SEEK_END)
+                    if handle.tell() == 0:
+                        handle.write(b"\0")
+                        handle.flush()
+                _FileLock(_lock_timeout()).acquire(handle, lock_path)
+            except OSError as error:
+                if handle is not None:
+                    handle.close()
+                raise PackageError(
+                    f"Cannot acquire project cache lock '{lock_path}': {error}"
+                ) from error
+        with _cache_state_guard:
+            _cache_depths[key] = depth + 1
+        try:
+            yield
+        finally:
+            with _cache_state_guard:
+                remaining = _cache_depths.get(key, 1) - 1
+                if remaining <= 0:
+                    _cache_depths.pop(key, None)
+                else:
+                    _cache_depths[key] = remaining
+            if remaining <= 0 and handle is not None:
+                _FileLock(_lock_timeout()).release(handle)
+                handle.close()
+    finally:
+        rlock.release()
+
+
+def _candidate_endpoints(endpoint: str, mirrors: Sequence[str] = ()) -> list[str]:
+    result = [registry_url(endpoint)]
+    seen = {result[0].casefold()}
+    for mirror in mirrors:
+        normalized = registry_url(mirror)
+        if normalized.casefold() not in seen:
+            seen.add(normalized.casefold())
+            result.append(normalized)
+    return result
+
+
+def search_registry(
+    endpoint: str,
+    query: str = "",
+    mirrors: Sequence[str] = (),
+) -> list[dict[str, str]]:
+    last_error: PackageError | None = None
+    index: Any = None
+    endpoints = _candidate_endpoints(endpoint, mirrors)
+    for candidate in endpoints:
+        url = f"{candidate}/v1/search.json"
+        try:
+            data, _ = _read_response(url, {"Accept": "application/json"}, MAX_METADATA_BYTES)
+        except PackageError as error:
+            last_error = error
+            continue
+        try:
+            index = json.loads(data.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError) as error:
+            raise PackageError(f"Registry search index is invalid: {error}") from error
+        break
+    if index is None:
+        if len(endpoints) == 1 and last_error is not None:
+            raise last_error
+        raise PackageError(f"Cannot fetch registry search index: {last_error}") from last_error
     if (
         not isinstance(index, dict)
         or isinstance(index.get("schema_version"), bool)
@@ -236,28 +517,107 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
-def _read_response(url: str, headers: dict[str, str], limit: int) -> tuple[bytes, Any]:
-    request = urllib.request.Request(url, headers=headers)
+def _retry_after_seconds(error: urllib.error.HTTPError) -> float | None:
+    value = error.headers.get("Retry-After") if error.headers is not None else None
+    if not value:
+        return None
     try:
-        opener = urllib.request.build_opener(_SafeRedirectHandler(_origin(url)))
-        with opener.open(request, timeout=HTTP_TIMEOUT) as response:
-            data = response.read(limit + 1)
-            if len(data) > limit:
-                raise PackageError(
-                    f"Registry response exceeded the {limit}-byte limit."
+        seconds = float(value.strip())
+    except ValueError:
+        return None
+    if seconds < 0 or seconds > 30:
+        return None
+    return seconds
+
+
+def _is_timeout(error: BaseException) -> bool:
+    if isinstance(error, TimeoutError):
+        return True
+    reason = getattr(error, "reason", None)
+    if isinstance(reason, TimeoutError):
+        return True
+    return "timed out" in str(error).casefold()
+
+
+def _read_response(
+    url: str,
+    headers: dict[str, str],
+    limit: int,
+    progress: Callable[[int, int | None], None] | None = None,
+) -> tuple[bytes, Any]:
+    timeout = http_timeout()
+    retries = http_retries()
+    backoff = http_backoff()
+    attempt = 0
+    while True:
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            opener = urllib.request.build_opener(_SafeRedirectHandler(_origin(url)))
+            with opener.open(request, timeout=timeout) as response:
+                total_header = response.headers.get("Content-Length")
+                total: int | None = None
+                if total_header is not None:
+                    try:
+                        total = int(total_header)
+                    except ValueError:
+                        total = None
+                    if total is not None and total > limit:
+                        raise PackageError(
+                            f"Registry response exceeded the {limit}-byte limit."
+                        )
+                data = bytearray()
+                while True:
+                    chunk = response.read(64 * 1024)
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if len(data) > limit:
+                        raise PackageError(
+                            f"Registry response exceeded the {limit}-byte limit."
+                        )
+                    if progress is not None:
+                        progress(len(data), total)
+                if total is not None and len(data) != total:
+                    raise http.client.IncompleteRead(bytes(data), total - len(data))
+                return bytes(data), response.headers
+        except PackageError:
+            raise
+        except urllib.error.HTTPError as error:
+            code = error.code
+            if code == 304:
+                response_headers = error.headers
+                error.close()
+                return b"", response_headers
+            retry_after = _retry_after_seconds(error)
+            detail = error.reason or str(error)
+            if code in RETRYABLE_HTTP_CODES and attempt < retries:
+                delay = retry_after if retry_after is not None else backoff * (2**attempt)
+                if delay > 0:
+                    time.sleep(delay)
+                attempt += 1
+                error.close()
+                continue
+            if code in (401, 403):
+                message = (
+                    f"Registry request was rejected (HTTP {code}) for {url}; "
+                    "authentication is not supported by this client."
                 )
-            return data, response.headers
-    except PackageError:
-        raise
-    except urllib.error.HTTPError as error:
-        if error.code == 304:
-            response_headers = error.headers
+            else:
+                message = f"Registry request failed (HTTP {code}) for {url}: {detail}"
             error.close()
-            return b"", response_headers
-        detail = error.reason or str(error)
-        raise PackageError(f"Registry request failed ({error.code}): {detail}") from error
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
-        raise PackageError(f"Registry request failed: {error}") from error
+            raise PackageError(message) from error
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
+            if attempt < retries:
+                delay = backoff * (2**attempt)
+                if delay > 0:
+                    time.sleep(delay)
+                attempt += 1
+                continue
+            if _is_timeout(error):
+                raise PackageError(
+                    f"Registry request timed out after {timeout:g}s for {url}: {error}"
+                ) from error
+            raise PackageError(f"Registry request failed for {url}: {error}") from error
 
 
 def _metadata_path(root: Path, name: str) -> Path:
@@ -270,15 +630,28 @@ def fetch_metadata(
     endpoint: str,
     offline: bool = False,
     use_cache: bool = True,
+    mirrors: Sequence[str] = (),
 ) -> dict[str, Any]:
+    endpoints = _candidate_endpoints(endpoint, mirrors)
+    primary = endpoints[0]
     if not use_cache:
         if offline:
             raise PackageError("Uncached metadata requests cannot run offline.")
-        metadata_url = f"{endpoint}/v1/packages/{urllib.parse.quote(name, safe='')}.json"
-        data, _ = _read_response(
-            metadata_url, {"Accept": "application/json"}, MAX_METADATA_BYTES
-        )
-        return _parse_metadata(data, name)
+        last_error: PackageError | None = None
+        for candidate in endpoints:
+            metadata_url = (
+                f"{candidate}/v1/packages/{urllib.parse.quote(name, safe='')}.json"
+            )
+            try:
+                data, _ = _read_response(
+                    metadata_url, {"Accept": "application/json"}, MAX_METADATA_BYTES
+                )
+            except PackageError as error:
+                last_error = error
+                continue
+            return _parse_metadata(data, name)
+        assert last_error is not None
+        raise last_error
 
     path = _metadata_path(root, name)
     headers: dict[str, str] = {"Accept": "application/json"}
@@ -297,6 +670,10 @@ def fetch_metadata(
         raise PackageError(f"Registry metadata cache is unreadable for '{name}': {error}") from error
     if not isinstance(cached_headers, dict):
         raise PackageError(f"Registry metadata cache headers are invalid for '{name}'.")
+    cached_endpoint = cached_headers.get("endpoint")
+    if cached_endpoint not in (None, primary):
+        cached = b""
+        cached_headers = {}
 
     if offline:
         if not cached:
@@ -313,20 +690,34 @@ def fetch_metadata(
             or any(ord(char) < 32 or ord(char) == 127 for char in value)
         ):
             raise PackageError(f"Registry metadata cache has an invalid {key} value.")
-        if value is not None:
+        if value is not None and cached:
             headers[header] = value
-    metadata_url = f"{endpoint}/v1/packages/{urllib.parse.quote(name, safe='')}.json"
-    try:
-        data, response_headers = _read_response(
-            metadata_url, headers, MAX_METADATA_BYTES
+    errors: list[PackageError] = []
+    response_headers: Any = None
+    data = b""
+    for candidate in endpoints:
+        metadata_url = (
+            f"{candidate}/v1/packages/{urllib.parse.quote(name, safe='')}.json"
         )
-    except PackageError as error:
+        try:
+            data, response_headers = _read_response(
+                metadata_url, headers, MAX_METADATA_BYTES
+            )
+        except PackageError as error:
+            errors.append(error)
+            continue
+        break
+    else:
         if cached:
+            detail = errors[-1] if errors else "unknown error"
             raise PackageError(
                 f"Cannot refresh metadata for '{name}' and cached metadata is "
-                f"available; retry with --offline to use it. {error}"
-            ) from error
-        raise
+                f"available; retry with --offline to use it. {detail}"
+            )
+        if len(errors) == 1:
+            raise errors[0]
+        detail = "; ".join(str(error) for error in errors)
+        raise PackageError(f"Cannot fetch metadata for '{name}': {detail}")
     if not data:
         if not cached:
             raise PackageError(
@@ -342,6 +733,7 @@ def fetch_metadata(
             cache_headers_path,
             json.dumps(
                 {
+                    "endpoint": primary,
                     "etag": response_headers.get("ETag"),
                     "last_modified": response_headers.get("Last-Modified"),
                 },
@@ -351,6 +743,44 @@ def fetch_metadata(
     except OSError as error:
         raise PackageError(f"Cannot cache registry metadata for '{name}': {error}") from error
     return parsed
+
+
+def prefetch_metadata(
+    root: Path,
+    names: Sequence[str],
+    endpoint: str,
+    offline: bool = False,
+    mirrors: Sequence[str] = (),
+) -> dict[str, dict[str, Any] | PackageError]:
+    """Fetch independent metadata documents concurrently within the limit."""
+    unique = sorted(set(names))
+    if not unique:
+        return {}
+    endpoints = _candidate_endpoints(endpoint, mirrors)
+    if offline or len(unique) == 1 or concurrency_limit() == 1:
+        results: dict[str, dict[str, Any] | PackageError] = {}
+        for name in unique:
+            try:
+                results[name] = fetch_metadata(
+                    root, name, endpoints[0], offline, mirrors=endpoints[1:]
+                )
+            except PackageError as error:
+                results[name] = error
+        return results
+    results = {}
+    with ThreadPoolExecutor(max_workers=min(concurrency_limit(), len(unique))) as pool:
+        futures = {
+            name: pool.submit(
+                fetch_metadata, root, name, endpoints[0], offline, True, endpoints[1:]
+            )
+            for name in unique
+        }
+        for name in unique:
+            try:
+                results[name] = futures[name].result()
+            except PackageError as error:
+                results[name] = error
+    return results
 
 
 def _parse_metadata(data: bytes, expected_name: str) -> dict[str, Any]:
@@ -475,10 +905,48 @@ def _atomic_write(path: Path, contents: bytes) -> None:
             temporary_path.unlink(missing_ok=True)
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError as error:
+        raise PackageError(f"Cannot read cached artifact '{path}': {error}") from error
+    return digest.hexdigest()
+
+
+def _shared_artifact_path(digest: str) -> Path | None:
+    cache = _shared_cache_dir()
+    if cache is None:
+        return None
+    return cache / "artifacts" / f"{digest}.tar.gz"
+
+
+def _store_shared_artifact(digest: str, data: bytes) -> None:
+    path = _shared_artifact_path(digest)
+    if path is None:
+        return
+    try:
+        if path.is_file():
+            try:
+                if _sha256_file(path) == digest:
+                    return
+            except PackageError:
+                pass
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(path, data)
+    except (OSError, PackageError):
+        # Sharing is an optimization; a read-only cache must not break installs.
+        return
+
+
 def ensure_artifact(
     root: Path,
     resolved: dict[str, Any],
     offline: bool = False,
+    progress: Callable[[str], None] | None = None,
+    mirrors: Sequence[str] = (),
 ) -> Path:
     digest = resolved.get("sha256")
     endpoint = resolved.get("registry")
@@ -499,30 +967,75 @@ def ensure_artifact(
                 f"Cached registry artifact has an invalid SHA-256: {archive_path}"
             )
         return archive_path
+
+    shared_path = _shared_artifact_path(digest)
+    if shared_path is not None and shared_path.is_file():
+        if _sha256_file(shared_path) == digest:
+            try:
+                _atomic_write(archive_path, shared_path.read_bytes())
+            except OSError as error:
+                raise PackageError(
+                    f"Cannot copy shared registry artifact to '{archive_path}': {error}"
+                ) from error
+            if progress is not None:
+                progress(f"Using shared cached artifact {digest}")
+            return archive_path
+        if offline:
+            raise PackageError(
+                f"Shared cached artifact failed SHA-256 verification: {shared_path}"
+            )
     if offline:
         raise PackageError(
             f"Registry artifact {digest} is not cached for offline installation."
         )
-    url = artifact_url(endpoint, artifact)
-    data, _ = _read_response(url, {}, MAX_ARTIFACT_BYTES)
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise PackageError(f"Registry artifact SHA-256 mismatch for {url}.")
+    endpoints = _candidate_endpoints(endpoint, mirrors)
+    errors: list[PackageError] = []
+    data: bytes | None = None
+    for candidate in endpoints:
+        url = artifact_url(candidate, artifact)
+        last_progress = [-1]
+
+        def on_bytes(downloaded: int, total: int | None) -> None:
+            if progress is None:
+                return
+            if total:
+                percentage = min(100, downloaded * 100 // total)
+                if percentage != last_progress[0] and (
+                    percentage == 100 or percentage - last_progress[0] >= 25
+                ):
+                    last_progress[0] = percentage
+                    progress(f"Downloading {artifact}: {percentage}%")
+            elif downloaded // (10 * 1024 * 1024) != last_progress[0]:
+                last_progress[0] = downloaded // (10 * 1024 * 1024)
+                progress(f"Downloading {artifact}: {downloaded} bytes")
+
+        if progress is not None:
+            progress(f"Downloading {artifact} from {candidate}")
+        try:
+            candidate_data, _ = _read_response(
+                url, {}, MAX_ARTIFACT_BYTES, progress=on_bytes
+            )
+        except PackageError as error:
+            errors.append(error)
+            continue
+        if hashlib.sha256(candidate_data).hexdigest() != digest:
+            errors.append(PackageError(f"Registry artifact SHA-256 mismatch for {url}."))
+            continue
+        data = candidate_data
+        if progress is not None:
+            progress(f"Verified SHA-256 for {artifact}")
+        break
+    if data is None:
+        if len(errors) == 1:
+            raise errors[0]
+        detail = "; ".join(str(error) for error in errors)
+        raise PackageError(f"Registry artifact download failed for {digest}: {detail}")
     try:
         _atomic_write(archive_path, data)
     except OSError as error:
-        raise PackageError(f"Cannot cache registry artifact '{url}': {error}") from error
+        raise PackageError(f"Cannot cache registry artifact '{artifact}': {error}") from error
+    _store_shared_artifact(digest, data)
     return archive_path
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    try:
-        with path.open("rb") as source:
-            for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                digest.update(chunk)
-    except OSError as error:
-        raise PackageError(f"Cannot read cached artifact '{path}': {error}") from error
-    return digest.hexdigest()
 
 
 def tree_sha256(root: Path) -> str:
@@ -554,15 +1067,56 @@ def tree_sha256(root: Path) -> str:
     return digest.hexdigest()
 
 
+def _recover_package_directory(parent: Path, name: str) -> Path:
+    destination = parent / name
+    try:
+        entries = list(parent.iterdir()) if parent.is_dir() else []
+    except OSError as error:
+        raise PackageError(f"Cannot inspect package cache '{parent}': {error}") from error
+    backups: list[Path] = []
+    for entry in entries:
+        if entry.name.startswith(f".{name}.install."):
+            try:
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+            except OSError:
+                pass
+        elif entry.name.startswith(f".{name}.previous."):
+            backups.append(entry)
+    if not destination.exists() and backups:
+        backups.sort(key=lambda path: path.name)
+        restore = backups.pop(0)
+        try:
+            os.replace(restore, destination)
+        except OSError as error:
+            raise PackageError(
+                f"Cannot restore interrupted package installation '{destination}': {error}"
+            ) from error
+    for backup in backups:
+        if destination.exists():
+            try:
+                if backup.is_dir() and not backup.is_symlink():
+                    shutil.rmtree(backup)
+                else:
+                    backup.unlink()
+            except OSError:
+                pass
+    return destination
+
+
 def install_archive(
     root: Path,
     name: str,
     version: str,
     resolved: dict[str, Any],
     offline: bool = False,
+    progress: Callable[[str], None] | None = None,
+    mirrors: Sequence[str] = (),
 ) -> Path:
-    archive = ensure_artifact(root, resolved, offline)
-    destination = root / ".yuba" / "packages" / name
+    archive = ensure_artifact(root, resolved, offline, progress, mirrors)
+    destination = _recover_package_directory(root / ".yuba" / "packages", name)
     if destination.is_symlink() or (
         destination.exists() and not destination.is_dir()
     ):
@@ -732,10 +1286,11 @@ def _extract_archive(archive: Path, destination: Path) -> None:
                     raise PackageError(
                         f"Registry artifact contains an invalid path: {name!r}."
                     ) from error
-                portable_name = str(path).casefold()
+                portable_name = unicodedata.normalize("NFC", str(path)).casefold()
                 if (
                     not name
                     or "\\" in name
+                    or any(ord(char) < 32 or ord(char) == 127 for char in name)
                     or str(path) != name.rstrip("/")
                     or path.is_absolute()
                     or any(part in ("", ".", "..") for part in path.parts)

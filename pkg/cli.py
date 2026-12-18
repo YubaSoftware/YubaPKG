@@ -20,14 +20,28 @@ from .core import (
     read_manifest,
     read_lockfile,
 )
+from .package import (
+    format_dry_run,
+    pack_package,
+    publish_dry_run,
+    validate_package,
+)
 from .registry import (
+    cache_lock,
+    configured_registry_mirrors,
     configured_registry_url,
     fetch_metadata,
+    registry_mirrors,
     registry_url,
     search_registry,
+    set_registry_mirrors,
     set_registry_url,
 )
 from .semver import Version, satisfies
+
+
+def _report_progress(message: str) -> None:
+    print(f"yubapkg: {message}", file=sys.stderr, flush=True)
 
 
 _CACHE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*\Z")
@@ -50,6 +64,11 @@ def _parser() -> argparse.ArgumentParser:
             "  yubapkg package add text_utils --registry ^1.2.0\n"
             "  yubapkg package install --offline\n"
             "  yubapkg package install --frozen\n"
+            "  yubapkg package validate\n"
+            "  yubapkg package pack --output dist\\text_utils-1.2.0.tar.gz\n"
+            "  yubapkg package publish --dry-run\n"
+            "Set YUBAPKG_REGISTRY_URL for the trusted HTTPS registry endpoint and\n"
+            "YUBAPKG_REGISTRY_MIRRORS (comma-separated URLs) for trusted mirrors.\n"
             "Publishing is not supported; no public registry is operated by YubaPKG."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -70,6 +89,11 @@ def _parser() -> argparse.ArgumentParser:
             "  yubapkg package add text_utils --registry ^1.2.0\n"
             "  yubapkg package install --offline\n"
             "  yubapkg package install --frozen\n"
+            "  yubapkg package validate\n"
+            "  yubapkg package pack --output dist\\text_utils-1.2.0.tar.gz\n"
+            "  yubapkg package publish --dry-run\n"
+            "Set YUBAPKG_REGISTRY_URL for the trusted HTTPS registry endpoint and\n"
+            "YUBAPKG_REGISTRY_MIRRORS (comma-separated URLs) for trusted mirrors.\n"
             "Publishing is not supported; no public registry is operated by YubaPKG."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -124,10 +148,32 @@ def _parser() -> argparse.ArgumentParser:
     clean.add_argument("kind", choices=("metadata", "artifacts", "packages"))
     clean.add_argument("target", nargs="?", help="package name or artifact SHA-256; omit to clear that cache")
     config = package_commands.add_parser("config", help="get or set trusted registry configuration")
-    config.add_argument("key", choices=("registry",))
-    config.add_argument("url", nargs="?", help="registry HTTPS base URL")
+    config.add_argument("key", choices=("registry", "mirrors"))
+    config.add_argument(
+        "url",
+        nargs="?",
+        help="registry HTTPS base URL, or a comma-separated list of mirror URLs",
+    )
     config.add_argument("--global", dest="global_config", action="store_true", help="use user-level configuration")
     config.add_argument("--unset", action="store_true", help="remove the selected configuration")
+    validate = package_commands.add_parser(
+        "validate", help="validate package manifest, entry, metadata, and files"
+    )
+    validate.add_argument("directory", nargs="?", default=".")
+    pack = package_commands.add_parser(
+        "pack", help="build a deterministic package archive"
+    )
+    pack.add_argument("directory", nargs="?", default=".")
+    pack.add_argument("--output", type=Path, help="archive output path")
+    publish = package_commands.add_parser(
+        "publish", help="preview publication with --dry-run (upload is not supported)"
+    )
+    publish.add_argument("directory", nargs="?", default=".")
+    publish.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="show package contents, generated metadata, and artifact hash",
+    )
     return parser
 
 
@@ -149,7 +195,12 @@ def _write_manifest(root: Path, manifest: dict) -> None:
         raise PackageError(f"Cannot write '{path}': {error}") from error
 
 
-def _change_dependency(root: Path, name: str, source: dict | None) -> None:
+def _change_dependency(
+    root: Path,
+    name: str,
+    source: dict | None,
+    progress=None,
+) -> None:
     manifest = read_manifest(root)
     previous = (root / MANIFEST_NAME).read_bytes()
     if source is None:
@@ -160,7 +211,7 @@ def _change_dependency(root: Path, name: str, source: dict | None) -> None:
         manifest["dependencies"][name] = source
     _write_manifest(root, manifest)
     try:
-        install(root)
+        install(root, progress=progress)
     except PackageError as error:
         try:
             (root / MANIFEST_NAME).write_bytes(previous)
@@ -227,14 +278,15 @@ def _run_cache(root: Path, command: str, kind: str | None = None, target: str | 
             raise PackageError(f"Cannot inspect {kind} cache '{base}': {error}") from error
     removed = 0
     try:
-        for path in targets:
-            if not path.exists() and not path.is_symlink():
-                continue
-            if path.is_symlink() or path.is_file():
-                path.unlink()
-            elif path.is_dir():
-                shutil.rmtree(path)
-            removed += 1
+        with cache_lock(root):
+            for path in targets:
+                if not path.exists() and not path.is_symlink():
+                    continue
+                if path.is_symlink() or path.is_file():
+                    path.unlink()
+                elif path.is_dir():
+                    shutil.rmtree(path)
+                removed += 1
     except OSError as error:
         raise PackageError(f"Cannot clean {kind} cache: {error}") from error
     print(f"Removed {removed} {kind} cache item(s).")
@@ -297,7 +349,13 @@ def _run_outdated(root: Path, offline: bool) -> None:
                     or not isinstance(endpoint, str)
                 ):
                     raise PackageError(f"Registry lock entry for '{name}' is malformed.")
-                metadata = fetch_metadata(package_root, name, registry_url(endpoint), offline)
+                metadata = fetch_metadata(
+                    package_root,
+                    name,
+                    registry_url(endpoint),
+                    offline,
+                    mirrors=registry_mirrors(root),
+                )
                 locked_release = metadata["versions"].get(version)
                 candidates = sorted(
                     (Version.parse(value) for value in metadata["versions"]),
@@ -351,7 +409,9 @@ def _run(args: argparse.Namespace) -> int:
     if command == "search":
         endpoint = registry_url(root=discovered_root)
         query = " ".join(args.query)
-        results = search_registry(endpoint, query)
+        results = search_registry(
+            endpoint, query, mirrors=registry_mirrors(discovered_root)
+        )
         if not results:
             print("No packages found.")
         for result in results:
@@ -370,6 +430,7 @@ def _run(args: argparse.Namespace) -> int:
             args.name,
             endpoint,
             use_cache=discovered_root is not None,
+            mirrors=registry_mirrors(discovered_root),
         )
         versions = metadata["versions"]
         if args.version is not None:
@@ -395,17 +456,77 @@ def _run(args: argparse.Namespace) -> int:
         if args.unset and args.url is not None:
             raise PackageError("Do not provide a URL with --unset.")
         if args.url is None and not args.unset:
-            value = configured_registry_url(
-                discovered_root, global_config=args.global_config
-            )
-            print(value if value is not None else "Registry URL is not configured.")
+            if args.key == "registry":
+                value = configured_registry_url(
+                    discovered_root, global_config=args.global_config
+                )
+                print(value if value is not None else "Registry URL is not configured.")
+            else:
+                mirrors = configured_registry_mirrors(
+                    discovered_root, global_config=args.global_config
+                )
+                print(
+                    ", ".join(mirrors)
+                    if mirrors
+                    else "Registry mirrors are not configured."
+                )
             return 0
-        path = set_registry_url(
-            None if args.unset else args.url,
-            root=discovered_root,
-            global_config=args.global_config,
-        )
+        if args.key == "registry":
+            path = set_registry_url(
+                None if args.unset else args.url,
+                root=discovered_root,
+                global_config=args.global_config,
+            )
+        else:
+            mirrors = (
+                None
+                if args.unset
+                else [
+                    item.strip()
+                    for item in args.url.split(",")
+                    if item.strip()
+                ]
+            )
+            path = set_registry_mirrors(
+                mirrors,
+                root=discovered_root,
+                global_config=args.global_config,
+            )
         print(f"Updated registry configuration: {path}")
+        return 0
+    if command in ("validate", "pack", "publish"):
+        target = Path(args.directory)
+        if not (target / MANIFEST_NAME).is_file():
+            discovered = find_project_root(target.resolve())
+            if discovered is not None and target == Path("."):
+                target = discovered
+        if command == "validate":
+            issues = validate_package(target)
+            for issue in issues:
+                print(f"{issue.level}: {issue.message}")
+            errors = [issue for issue in issues if issue.level == "error"]
+            if errors:
+                print(f"Package validation failed with {len(errors)} error(s).")
+                return 1
+            if issues:
+                print(f"Package validation passed with {len(issues)} warning(s).")
+            else:
+                print("Package validation passed.")
+            return 0
+        if command == "pack":
+            archive = pack_package(target, args.output)
+            print(
+                f"Packed {archive.name}@{archive.version}: {archive.output_path}\n"
+                f"SHA-256: {archive.sha256}\nTree SHA-256: {archive.tree_sha256}"
+            )
+            return 0
+        if not args.dry_run:
+            raise PackageError(
+                "Publishing to a registry is not implemented; use "
+                "'yubapkg package publish --dry-run' to preview the package, "
+                "metadata, and artifact hash."
+            )
+        print(format_dry_run(publish_dry_run(target)))
         return 0
 
     root = discovered_root or _project_root()
@@ -420,23 +541,27 @@ def _run(args: argparse.Namespace) -> int:
             if args.git is None:
                 raise PackageError("--rev can only be used with --git.")
             source["rev"] = args.rev
-        _change_dependency(root, args.name, source)
+        _change_dependency(root, args.name, source, _report_progress)
         print(f"Added dependency '{args.name}'.")
     elif command == "remove":
-        _change_dependency(root, args.name, None)
+        _change_dependency(root, args.name, None, _report_progress)
         print(f"Removed dependency '{args.name}'.")
     elif command == "install":
         if args.frozen:
             check(root)
             print("Locked dependencies are installed and consistent.")
         else:
-            install(root, offline=args.offline)
+            install(root, offline=args.offline, progress=_report_progress)
             print("Dependencies installed and lockfile updated.")
     elif command == "update":
         manifest = read_manifest(root)
         if args.name and args.name not in manifest["dependencies"]:
             raise PackageError(f"Dependency '{args.name}' is not in the manifest.")
-        install(root, update={args.name} if args.name else True)
+        install(
+            root,
+            update={args.name} if args.name else True,
+            progress=_report_progress,
+        )
         print("Dependencies updated.")
     elif command == "list":
         manifest = read_manifest(root)
@@ -468,6 +593,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except PackageError as error:
         print(f"yubapkg: {error}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("yubapkg: cancelled", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

@@ -263,5 +263,184 @@ class PackageCoreTests(unittest.TestCase):
                 first_revision,
             )
 
+    def test_resolution_is_deterministic_regardless_of_manifest_key_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = initialize_project(root / "project")
+            for name in ("alpha", "beta", "gamma"):
+                package = root / name
+                write_package(package, name)
+                manifest_path = package / "yuba.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest["dependencies"] = {
+                    "shared": {"path": "../shared"}
+                }
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            shared = root / "shared"
+            write_package(shared, "shared")
+            manifest_path = project / "yuba.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["dependencies"] = {
+                "gamma": {"path": "../gamma"},
+                "alpha": {"path": "../alpha"},
+                "beta": {"path": "../beta"},
+            }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            first = install(project)
+            first_bytes = (project / "yuba.lock.json").read_bytes()
+
+            manifest["dependencies"] = {
+                "beta": {"path": "../beta"},
+                "alpha": {"path": "../alpha"},
+                "gamma": {"path": "../gamma"},
+            }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            (project / "yuba.lock.json").unlink()
+            second = install(project)
+            self.assertEqual(first, second)
+            self.assertEqual((project / "yuba.lock.json").read_bytes(), first_bytes)
+
+    def test_rejects_same_package_name_from_different_sources_with_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = initialize_project(root / "project")
+            first = root / "first"
+            second = root / "second"
+            shared_a = root / "shared-a"
+            shared_b = root / "shared-b"
+            for path, name in (
+                (first, "first"),
+                (second, "second"),
+                (shared_a, "shared"),
+                (shared_b, "shared"),
+            ):
+                write_package(path, name)
+            for path, dependency in ((first, "../shared-a"), (second, "../shared-b")):
+                manifest_path = path / "yuba.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest["dependencies"] = {"shared": {"path": dependency}}
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            manifest_path = project / "yuba.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["dependencies"] = {
+                "first": {"path": "../first"},
+                "second": {"path": "../second"},
+            }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaises(PackageError) as caught:
+                install(project)
+            message = str(caught.exception)
+            self.assertIn("different sources", message)
+            self.assertIn("project -> first -> shared", message)
+            self.assertIn("project -> second -> shared", message)
+
+    def test_rejects_aliases_optional_and_platform_dependency_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = initialize_project(Path(directory) / "project")
+            manifest_path = project / "yuba.json"
+            original = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for field, value in (
+                ("aliases", {"x": "y"}),
+                ("optionalDependencies", {}),
+                ("optional_dependencies", {}),
+                ("platformDependencies", {}),
+                ("platform_dependencies", {}),
+            ):
+                with self.subTest(field=field):
+                    manifest = dict(original)
+                    manifest[field] = value
+                    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                    with self.assertRaisesRegex(
+                        PackageError, f"unsupported field '{field}'"
+                    ):
+                        install(project)
+
+    def test_rejects_unsupported_lockfile_without_modifying_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = initialize_project(Path(directory) / "project")
+            path = project / "yuba.lock.json"
+            path.write_text(
+                json.dumps({"lock_version": 99, "dependencies": {}}), encoding="utf-8"
+            )
+            original = path.read_bytes()
+            with self.assertRaisesRegex(PackageError, "Unsupported or malformed lockfile"):
+                install(project)
+            self.assertEqual(path.read_bytes(), original)
+            path.write_text("{not json", encoding="utf-8")
+            broken = path.read_bytes()
+            with self.assertRaisesRegex(PackageError, "Invalid JSON"):
+                install(project)
+            self.assertEqual(path.read_bytes(), broken)
+
+    def test_upgrades_format_2_lockfile_and_preserves_nested_graph(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = initialize_project(root / "project")
+            first = root / "first"
+            second = root / "second"
+            write_package(first, "first")
+            write_package(second, "second")
+            first_manifest_path = first / "yuba.json"
+            first_manifest = json.loads(
+                first_manifest_path.read_text(encoding="utf-8")
+            )
+            first_manifest["dependencies"] = {"second": {"path": "../second"}}
+            first_manifest_path.write_text(json.dumps(first_manifest), encoding="utf-8")
+            second_entry = {
+                "source": {"path": "../second"},
+                "resolved": {"path": "../second"},
+                "package": {
+                    "name": "second",
+                    "version": "0.1.0",
+                    "entry": "main.yl",
+                    "yubalang": "1.2",
+                },
+                "dependencies": {},
+            }
+            (second / "yuba.lock.json").write_text(
+                json.dumps({"lock_version": 2, "dependencies": {}}),
+                encoding="utf-8",
+            )
+            (first / "yuba.lock.json").write_text(
+                json.dumps(
+                    {"lock_version": 2, "dependencies": {"second": second_entry}}
+                ),
+                encoding="utf-8",
+            )
+            old_lock = {
+                "lock_version": 2,
+                "dependencies": {
+                    "first": {
+                        "source": {"path": "../first"},
+                        "resolved": {"path": "../first"},
+                        "package": {
+                            "name": "first",
+                            "version": "0.1.0",
+                            "entry": "main.yl",
+                            "yubalang": "1.2",
+                        },
+                        "dependencies": {
+                            "second": second_entry,
+                        },
+                    }
+                },
+            }
+            (project / "yuba.lock.json").write_text(
+                json.dumps(old_lock), encoding="utf-8"
+            )
+            manifest_path = project / "yuba.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["dependencies"] = {"first": {"path": "../first"}}
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            check(project)
+            upgraded = install(project)
+            self.assertEqual(upgraded["lock_version"], 3)
+            self.assertIn(
+                "second",
+                upgraded["dependencies"]["first"]["dependencies"],
+            )
+            check(project)
+
+
 if __name__ == "__main__":
     unittest.main()

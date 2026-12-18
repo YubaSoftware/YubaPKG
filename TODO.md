@@ -33,10 +33,10 @@ in 1.1.0.
   ordering and invalid-version diagnostics.
 - [x] Define and implement supported version requirements such as exact
   versions, compatible ranges, inequalities, and wildcard behavior.
-- [ ] Resolve direct and transitive dependencies deterministically and
+- [x] Resolve direct and transitive dependencies deterministically and
   report incompatible constraints with the dependency paths that caused the
   conflict.
-- [ ] Define behavior for cycles, duplicate package names from different
+- [x] Define behavior for cycles, duplicate package names from different
   sources, package aliases, optional dependencies, and platform-specific
   dependencies.
 - [x] Respect each package's declared YubaLANG compatibility and report
@@ -61,20 +61,20 @@ in 1.1.0.
   consistency guarantees.
 - [x] Cache registry metadata with HTTP validators such as ETag or
   Last-Modified, and make cache expiration and offline behavior explicit.
-- [ ] Cache verified immutable package artifacts by content hash and share
+- [x] Cache verified immutable package artifacts by content hash and share
   them across projects where safe.
 - [x] Support offline install from a complete lockfile and local artifact
   cache; report exactly which required package is unavailable offline.
-- [ ] Use connection/read timeouts, bounded retries, clear cancellation,
+- [x] Use connection/read timeouts, bounded retries, clear cancellation,
   useful progress reporting, and actionable errors for HTTP failures.
-- [ ] Make concurrent installs safe when they share a cache; prevent
+- [x] Make concurrent installs safe when they share a cache; prevent
   corrupted partial downloads and handle interrupted processes.
-- [ ] Avoid unnecessary serial network requests; batch independent metadata
+- [x] Avoid unnecessary serial network requests; batch independent metadata
   lookups or downloads where the registry permits, with a configurable
   concurrency limit only if needed.
-- [ ] Measure cold and warm dependency-restore latency and registry request
+- [x] Measure cold and warm dependency-restore latency and registry request
   counts in tests or benchmarks; set targets before tuning.
-- [ ] Support registry mirrors or alternate endpoints without making
+- [x] Support registry mirrors or alternate endpoints without making
   lockfiles ambiguous about artifact identity.
 
 ## P0 - Secure artifacts and installation
@@ -123,12 +123,12 @@ in 1.1.0.
 
 ## P0 - Publishing and registry operations
 
-- [ ] Specify package archive contents, exclusions, generated metadata,
+- [x] Specify package archive contents, exclusions, generated metadata,
   deterministic ordering, timestamps, and reproducible package hashes.
-- [ ] Add a package validation command that checks manifest fields, name and
+- [x] Add a package validation command that checks manifest fields, name and
   version validity, entry files, compatibility, dependency declarations,
   archive safety, and license/attribution metadata.
-- [ ] Add a dry-run publish command that shows the exact package contents,
+- [x] Add a dry-run publish command that shows the exact package contents,
   resolved metadata, and artifact hash before upload.
 - [ ] Implement publishing to the chosen registry with authentication,
   immutable version enforcement, retry-safe upload behavior, and clear
@@ -139,26 +139,26 @@ in 1.1.0.
   lockfile installs; prevent destructive replacement of released artifacts.
 - [ ] Define registry backup, restore, moderation, incident response, and
   availability expectations before depending on a public service.
-- [ ] Document how a community member can host or mirror a registry and how
+- [x] Document how a community member can host or mirror a registry and how
   clients choose trusted sources.
 
 ## P0 - Testing, compatibility, and release
 
-- [ ] Add unit tests for version parsing, range matching, graph solving,
+- [x] Add unit tests for version parsing, range matching, graph solving,
   conflict explanations, deterministic output, and lockfile migration.
-- [ ] Run registry-client tests against a local test server for caching,
+- [x] Run registry-client tests against a local test server for caching,
   conditional requests, offline mode, timeouts, retries, and HTTP errors.
-- [ ] Add tests for corrupt and mismatched hashes, archive path traversal,
+- [x] Add tests for corrupt and mismatched hashes, archive path traversal,
   malformed archives, interrupted downloads, and atomic install recovery.
-- [ ] Add CLI end-to-end tests for project creation, adding registry
+- [x] Add CLI end-to-end tests for project creation, adding registry
   dependencies, install/update/list/tree/check, and frozen CI installs.
 - [x] Add integration tests that install a transitive registry dependency
   graph and run its imports with the matching YubaLANG runtime offline.
-- [ ] Test supported Python versions and Windows, Linux, and macOS path,
+- [x] Test supported Python versions and Windows, Linux, and macOS path,
   cache, and archive behavior.
 - [x] Document supported manifest and lockfile versions, YubaLANG
   compatibility, registry configuration, cache location, and offline use.
-- [ ] Publish YubaPKG 1.1.0 release notes, migration guidance, and known
+- [x] Publish YubaPKG 1.1.0 release notes, migration guidance, and known
   registry limitations.
 
 ## P1 - Registry ecosystem
