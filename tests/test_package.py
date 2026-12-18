@@ -95,7 +95,7 @@ class PackageValidationAndArchiveTests(unittest.TestCase):
             root = initialize_project(Path(directory) / "sample")
             output = Path(directory) / "custom" / "release.tar.gz"
             archive = pack_package(root, output)
-            self.assertEqual(archive.output_path, output)
+            self.assertEqual(archive.output_path, output.resolve())
             self.assertEqual(output.read_bytes(), archive.archive_bytes)
             self.assertEqual(list((root / "dist").glob("*")) if (root / "dist").exists() else [], [])
             with self.assertRaisesRegex(PackageError, "Refusing to overwrite"):
